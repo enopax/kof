@@ -102,15 +102,41 @@ func (r *ClusterDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-func addClusterNameLabel(ctx context.Context, client client.Client, cd *kcmv1beta1.ClusterDeployment) error {
+// addClusterNameLabel puts the cluster's own name into a label, so the
+// propagation objects can be addressed by it.
+//
+// It **patches** rather than updates, and that is the whole point. An Update
+// sends the entire object back, and the Go types serialise `spec.ipamClaim`
+// and `spec.serviceSpec.provider` as empty objects when they are unset. Since
+// k0rdent 1.13 the CRD carries `minProperties: 1` on both, so the API server
+// rejects the write:
+//
+//	ClusterDeployment.k0rdent.mirantis.com "dev" is invalid:
+//	  spec.serviceSpec.provider: Invalid value: 0: should have at least 1 properties
+//	  spec.ipamClaim:            Invalid value: 0: should have at least 1 properties
+//
+// Measured on 2026-11-28: a child cluster created after the 1.13 upgrade never
+// received the label, so `kof-cluster-config-<cluster>` and the VMUser
+// credentials were never created, two Sveltos profiles went
+// FailedNonRetriable, and the ClusterDeployment stayed at "1/3 Services are
+// ready" while the operator retried every 15 seconds. Clusters labelled
+// before the upgrade were untouched, because Kubernetes does not re-validate
+// a stored field that nobody writes.
+//
+// A merge patch is computed from the difference, so it carries
+// `metadata.labels` and nothing else. The empty spec fields are never sent and
+// cannot be rejected.
+func addClusterNameLabel(ctx context.Context, c client.Client, cd *kcmv1beta1.ClusterDeployment) error {
 	log := log.FromContext(ctx)
+
+	patch := client.MergeFrom(cd.DeepCopy())
 	if cd.Labels == nil {
 		cd.Labels = make(map[string]string)
 	}
 	cd.Labels[labels.ClusterNameLabel] = cd.Name
 
 	log.Info("Adding cluster name label to ClusterDeployment", "name", cd.Name, "namespace", cd.Namespace)
-	if err := client.Update(ctx, cd); err != nil {
+	if err := c.Patch(ctx, cd, patch); err != nil {
 		return fmt.Errorf("failed to add cluster name label to ClusterDeployment %s/%s: %v", cd.Namespace, cd.Name, err)
 	}
 	return nil

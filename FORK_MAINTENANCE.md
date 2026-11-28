@@ -210,6 +210,72 @@ kubectl patch multiclusterservice kof-child-config-propagation-<hash> --type mer
 Setting the name is allowed on an existing object: it is immutable only **once
 set** (`oldSelf == '' || self == oldSelf`).
 
+## The cluster-name label must be patched, never updated (PR enopax/kof#7)
+
+Same CRD change, a different victim — and this one stops a child cluster from
+working at all.
+
+`addClusterNameLabel` in
+`kof-operator/internal/controller/clusterdeployment_controller.go` used
+`client.Update`, which sends the **whole** object back. The Go types serialise
+`spec.ipamClaim` and `spec.serviceSpec.provider` as empty objects when unset,
+and since k0rdent 1.13 the `ClusterDeployment` CRD carries `minProperties: 1`
+on both. Every write is rejected:
+
+```
+failed to add cluster name label to ClusterDeployment kcm-system/dev:
+  spec.serviceSpec.provider: Invalid value: 0: should have at least 1 properties
+  spec.ipamClaim:            Invalid value: 0: should have at least 1 properties
+```
+
+The fix is three lines — compute a merge patch and send that, so only
+`metadata.labels` travels:
+
+```diff
+-func addClusterNameLabel(ctx context.Context, client client.Client, cd *kcmv1beta1.ClusterDeployment) error {
++func addClusterNameLabel(ctx context.Context, c client.Client, cd *kcmv1beta1.ClusterDeployment) error {
+ 	log := log.FromContext(ctx)
++
++	patch := client.MergeFrom(cd.DeepCopy())
+ 	if cd.Labels == nil {
+ 		cd.Labels = make(map[string]string)
+ 	}
+ 	cd.Labels[labels.ClusterNameLabel] = cd.Name
+ 
+ 	log.Info("Adding cluster name label to ClusterDeployment", ...)
+-	if err := client.Update(ctx, cd); err != nil {
++	if err := c.Patch(ctx, cd, patch); err != nil {
+```
+
+(The parameter had to be renamed: it shadowed the `client` package.)
+
+### Why it was not noticed at the upgrade
+
+Kubernetes does not re-validate a stored field that nobody writes. Every
+cluster labelled **before** the 1.13 upgrade kept working and still carries
+`ipamClaim: {}` and `serviceSpec.provider: {}` in its spec. Only a cluster
+created **after** the upgrade needs the label written — and fails.
+
+Measured on 2026-11-28 on `kcm-system/dev`: no label, therefore no
+`kof-cluster-config-dev` and no VMUser credentials secret, therefore two
+Sveltos profiles `FailedNonRetriable`, therefore `1/3 Services are ready` —
+while the operator retried every 15 seconds for twelve hours. The cluster
+itself was healthy the whole time; only its telemetry wiring was missing.
+
+### Healing a cluster that is already stuck
+
+The label can be set from outside, because `kubectl label` sends a patch and
+therefore never touches the spec:
+
+```bash
+kubectl label clusterdeployment -n kcm-system <cluster> \
+  k0rdent.mirantis.com/kof-cluster-name=<cluster>
+```
+
+Within two minutes the operator creates `kof-cluster-config-<cluster>` and the
+VMUser credentials, and the services go ready. This works with the **old**
+image too — it is the remedy until a patched one is rolled out.
+
 ### What this patch does *not* cover
 
 The four MultiClusterServices created by the KOF **charts** —
