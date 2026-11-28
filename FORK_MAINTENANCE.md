@@ -210,7 +210,7 @@ kubectl patch multiclusterservice kof-child-config-propagation-<hash> --type mer
 Setting the name is allowed on an existing object: it is immutable only **once
 set** (`oldSelf == '' || self == oldSelf`).
 
-## The cluster-name label must be patched, never updated (PR enopax/kof#7)
+## The cluster-name label must be patched, never updated (PR enopax/kof#7, image `v1.10.0-hetzner.5`)
 
 Same CRD change, a different victim — and this one stops a child cluster from
 working at all.
